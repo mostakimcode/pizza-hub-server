@@ -192,17 +192,40 @@ const safeUser = (user) => user ? ({
   isBlocked: Boolean(user.isBlocked),
 }) : null;
 
-const attachVendor = async (item) => {
-  const vendor = await findUserById(item.vendorId);
-  return {
+const vendorSummary = (vendor) => vendor ? {
+  name: vendor.name,
+  image: vendor.image || "",
+  businessName: vendor.businessName || "",
+  subscriptionPlan: isPremiumUser({ subscriptionPlan: vendor.subscriptionPlan, subscriptionExpiresAt: vendor.subscriptionExpiresAt }) ? "premium" : "free",
+} : null;
+
+const attachVendor = async (item) => ({
+  ...item,
+  vendor: vendorSummary(await findUserById(item.vendorId)),
+});
+
+const attachVendors = async (items) => {
+  const vendorIds = [...new Set(items.map((item) => String(item.vendorId || "")).filter(Boolean))];
+  if (!vendorIds.length) return items.map((item) => ({ ...item, vendor: null }));
+
+  const vendorObjectIds = vendorIds.filter(ObjectId.isValid).map((id) => new ObjectId(id));
+  const vendors = await userCollection.find({
+    $or: [
+      { _id: { $in: [...vendorIds, ...vendorObjectIds] } },
+      { id: { $in: vendorIds } },
+    ],
+  }).toArray();
+  const vendorsById = new Map();
+  for (const vendor of vendors) {
+    for (const id of [vendor._id, vendor.id]) {
+      if (id != null) vendorsById.set(String(id), vendor);
+    }
+  }
+
+  return items.map((item) => ({
     ...item,
-    vendor: vendor ? {
-      name: vendor.name,
-      image: vendor.image || "",
-      businessName: vendor.businessName || "",
-      subscriptionPlan: isPremiumUser({ subscriptionPlan: vendor.subscriptionPlan, subscriptionExpiresAt: vendor.subscriptionExpiresAt }) ? "premium" : "free",
-    } : null,
-  };
+    vendor: vendorSummary(vendorsById.get(String(item.vendorId))),
+  }));
 };
 
 const attachOrderDetails = async (order, includeCustomer = false) => {
@@ -265,12 +288,14 @@ app.get("/menu-items", async (req, res) => {
     if (sort === "price_asc") sortOption = { price: 1, createdAt: -1 };
     if (sort === "price_desc") sortOption = { price: -1, createdAt: -1 };
 
-    const rawItems = await menuItemsCollection.find(query).sort(sortOption).limit(limit).toArray();
-    let items = await Promise.all(rawItems.map(attachVendor));
+    const [rawItems, total] = await Promise.all([
+      menuItemsCollection.find(query).sort(sortOption).limit(limit).toArray(),
+      menuItemsCollection.countDocuments(query),
+    ]);
+    let items = await attachVendors(rawItems);
     if (sort === "featured") {
       items.sort((a, b) => Number(b.vendor?.subscriptionPlan === "premium") - Number(a.vendor?.subscriptionPlan === "premium") || new Date(b.createdAt) - new Date(a.createdAt));
     }
-    const total = await menuItemsCollection.countDocuments(query);
     return res.status(200).send({ items, total });
   } catch (error) {
     console.error("Fetch menu error:", error);
@@ -570,7 +595,14 @@ app.post("/favorites/:id", verifyToken, allowRoles("customer"), async (req, res)
     if (!validObjectId(req.params.id)) return res.status(400).send({ message: "Invalid menu item ID." });
     const item = await menuItemsCollection.findOne({ _id: new ObjectId(req.params.id), status: "approved", isAvailable: true });
     if (!item) return res.status(404).send({ message: "Menu item not found." });
-    await userCollection.updateOne({ _id: req.user._id }, { $addToSet: { favorites: String(item._id) } });
+    const user = await findUserById(req.user.id);
+    if (!user) return res.status(404).send({ message: "Customer account was not found." });
+
+    const update = Array.isArray(user.favorites)
+      ? { $addToSet: { favorites: String(item._id) }, $set: { updatedAt: new Date() } }
+      : { $set: { favorites: [String(item._id)], updatedAt: new Date() } };
+    const result = await userCollection.updateOne({ _id: user._id }, update);
+    if (!result.matchedCount) return res.status(404).send({ message: "Customer account was not found." });
     return res.send({ success: true, message: "Added to favourites." });
   } catch (error) {
     console.error("Add favourite error:", error);
@@ -581,7 +613,14 @@ app.post("/favorites/:id", verifyToken, allowRoles("customer"), async (req, res)
 app.delete("/favorites/:id", verifyToken, allowRoles("customer"), async (req, res) => {
   try {
     if (!validObjectId(req.params.id)) return res.status(400).send({ message: "Invalid menu item ID." });
-    await userCollection.updateOne({ _id: req.user._id }, { $pull: { favorites: String(req.params.id) } });
+    const user = await findUserById(req.user.id);
+    if (!user) return res.status(404).send({ message: "Customer account was not found." });
+
+    const update = Array.isArray(user.favorites)
+      ? { $pull: { favorites: String(req.params.id) }, $set: { updatedAt: new Date() } }
+      : { $set: { favorites: [], updatedAt: new Date() } };
+    const result = await userCollection.updateOne({ _id: user._id }, update);
+    if (!result.matchedCount) return res.status(404).send({ message: "Customer account was not found." });
     return res.send({ success: true, message: "Removed from favourites." });
   } catch (error) {
     console.error("Remove favourite error:", error);
@@ -594,26 +633,34 @@ app.delete("/favorites/:id", verifyToken, allowRoles("customer"), async (req, re
 app.get("/dashboard/overview", verifyToken, async (req, res) => {
   try {
     if (req.user.role === "vendor") {
-      const [totalMenuItems, activeMenuItems, totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders] = await Promise.all([
+      const [totalMenuItems, activeMenuItems, orderCounts] = await Promise.all([
         menuItemsCollection.countDocuments({ vendorId: req.user.id }),
         menuItemsCollection.countDocuments({ vendorId: req.user.id, isAvailable: true, status: { $in: ["pending", "approved"] } }),
-        ordersCollection.countDocuments({ vendorId: req.user.id }),
-        ordersCollection.countDocuments({ vendorId: req.user.id, status: "pending" }),
-        ordersCollection.countDocuments({ vendorId: req.user.id, status: "accepted" }),
-        ordersCollection.countDocuments({ vendorId: req.user.id, status: "rejected" }),
-        ordersCollection.countDocuments({ vendorId: req.user.id, status: "cancelled" }),
+        ordersCollection.aggregate([
+          { $match: { vendorId: req.user.id } },
+          { $group: { _id: "$status", count: { $sum: 1 } } },
+        ]).toArray(),
       ]);
+      const orderBreakdown = Object.fromEntries(orderCounts.map(({ _id, count }) => [_id, count]));
+      const totalOrders = orderCounts.reduce((total, { count }) => total + count, 0);
+      const pendingOrders = orderBreakdown.pending || 0;
+      const acceptedOrders = orderBreakdown.accepted || 0;
+      const rejectedOrders = orderBreakdown.rejected || 0;
+      const cancelledOrders = orderBreakdown.cancelled || 0;
       return res.send({ stats: { totalMenuItems, activeMenuItems, totalOrders, pendingOrders, acceptedOrders, rejectedOrders, subscriptionPlan: isPremiumUser(req.user) ? "premium" : "free", orderBreakdown: { pending: pendingOrders, accepted: acceptedOrders, rejected: rejectedOrders, cancelled: cancelledOrders } } });
     }
 
     if (req.user.role === "customer") {
-      const [totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders] = await Promise.all([
-        ordersCollection.countDocuments({ customerId: req.user.id }),
-        ordersCollection.countDocuments({ customerId: req.user.id, status: "pending" }),
-        ordersCollection.countDocuments({ customerId: req.user.id, status: "accepted" }),
-        ordersCollection.countDocuments({ customerId: req.user.id, status: "rejected" }),
-        ordersCollection.countDocuments({ customerId: req.user.id, status: "cancelled" }),
-      ]);
+      const orderCounts = await ordersCollection.aggregate([
+        { $match: { customerId: req.user.id } },
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]).toArray();
+      const orderBreakdown = Object.fromEntries(orderCounts.map(({ _id, count }) => [_id, count]));
+      const totalOrders = orderCounts.reduce((total, { count }) => total + count, 0);
+      const pendingOrders = orderBreakdown.pending || 0;
+      const acceptedOrders = orderBreakdown.accepted || 0;
+      const rejectedOrders = orderBreakdown.rejected || 0;
+      const cancelledOrders = orderBreakdown.cancelled || 0;
       return res.send({ stats: { totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders } });
     }
 
