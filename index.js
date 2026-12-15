@@ -126,6 +126,7 @@ const verifyToken = async (req, res, next) => {
   const token = authHeader.slice("Bearer ".length).trim();
   if (!token) return res.status(401).send({ msg: "Unauthorized!" });
 
+  
   let payload;
   try {
     const result = await jwtVerify(token, getRemoteJwks());
