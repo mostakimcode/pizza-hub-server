@@ -135,6 +135,7 @@ const verifyToken = async (req, res, next) => {
     console.warn("JWT verification failed:", error.code || error.message);
     return res.status(401).send({ msg: "Invalid or expired token." });
   }
+  
 
   try {
     const userId = payload.sub || payload.id;
