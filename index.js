@@ -136,6 +136,7 @@ const verifyToken = async (req, res, next) => {
     return res.status(401).send({ msg: "Invalid or expired token." });
   }
 
+  
   try {
     const userId = payload.sub || payload.id;
     const user = await findUserById(userId);
